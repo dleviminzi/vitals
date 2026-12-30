@@ -9,6 +9,11 @@ A lightweight, native Windows hardware monitor and crash-safe CSV telemetry logg
   - **GPU:** Temperature (°C), Power (W / % TDP), VRAM (GB), Core & Memory Clocks, Fan %, Utilization %, NVML hardware/thermal throttle status
   - **CPU:** Die Temperature (°C, optional via AMD Ryzen Master SDK), Package & Max-Core Power (W via Windows RAPL/PDH), Actual Frequency (MHz), Load (%)
   - **System:** Combined CPU + GPU Power (W), System RAM (GB / %)
+- **Interactive charts & history:**
+  - **Drag to scrub** across any chart to inspect historical values and exact `HH:MM:SS` timestamps synced across all metrics.
+  - **Click any chart to enlarge** into a full-window view with Window Min / Avg / Peak stats and quick metric switching (`Esc` to return).
+  - **Adjustable time windows** (`1m`, `5m`, `15m`, `1h`, `All`) preloaded from today's CSV log on startup.
+- **Custom Windows icon & taskbar pinning:** Multi-resolution icon (`assets/vitals.ico`, generated via `scripts/gen_icon.py` and embedded via `scripts/embed_icon.py`) plus explicit `AppUserModelID` for clean taskbar grouping and pinning.
 - **Crash-safe CSV logging:** Appends daily rotating CSV files (`logs/vitals-YYYY-MM-DD.csv`) using `FILE_APPEND_DATA` + `FlushFileBuffers` on every sample so sudden resets preserve the last reading on disk.
 - **Headless CLI mode:** Run without a window for silent background logging.
 

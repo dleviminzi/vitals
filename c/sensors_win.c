@@ -4,6 +4,7 @@
 #include <pdhmsg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct VitalsSample {
@@ -182,8 +183,65 @@ static void init_ryzen_temp(void) {
     }
 }
 
+typedef HRESULT (WINAPI *fn_SetAppUserModelID)(PCWSTR);
+
+static void init_app_id(void) {
+    HMODULE sh = LoadLibraryA("shell32.dll");
+    if (!sh) return;
+    fn_SetAppUserModelID p_set = (fn_SetAppUserModelID)GetProcAddress(sh, "SetCurrentProcessExplicitAppUserModelID");
+    if (p_set) {
+        p_set(L"Vitals.HardwareMonitor");
+    }
+}
+
+void vitals_apply_window_icon(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!hwnd || !IsWindow(hwnd)) return;
+
+    HINSTANCE hInst = GetModuleHandleW(NULL);
+    HICON hBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                   LR_DEFAULTCOLOR);
+    HICON hSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                     LR_DEFAULTCOLOR);
+
+    if (!hBig || !hSmall) {
+        char exe_path[MAX_PATH];
+        DWORD n = GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            char* slash = strrchr(exe_path, '\\');
+            if (slash) {
+                *slash = '\0';
+                char ico_path[MAX_PATH];
+                snprintf(ico_path, sizeof(ico_path), "%s\\vitals.ico", exe_path);
+                if (!hBig) {
+                    hBig = (HICON)LoadImageA(NULL, ico_path, IMAGE_ICON,
+                                             GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                             LR_LOADFROMFILE);
+                }
+                if (!hSmall) {
+                    hSmall = (HICON)LoadImageA(NULL, ico_path, IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                               LR_LOADFROMFILE);
+                }
+            }
+        }
+    }
+
+    if (hBig) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hBig);
+        SetClassLongPtrW(hwnd, GCLP_HICON, (LONG_PTR)hBig);
+    }
+    if (hSmall) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hSmall);
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, (LONG_PTR)hSmall);
+    }
+}
+
 int32_t vitals_init(void) {
     if (g_inited) return 1;
+    init_app_id();
     init_nvml();
     init_pdh();
     init_ryzen_temp();
@@ -408,4 +466,96 @@ int32_t vitals_log_append(const char* log_dir, const VitalsSample* s) {
 
 void vitals_sleep_ms(uint32_t ms) {
     Sleep(ms);
+}
+
+// Loads up to max_count most recent samples from today's CSV file into out_buf.
+int32_t vitals_load_today_csv(const char* log_dir, VitalsSample* out_buf, int32_t max_count) {
+    if (!log_dir || !out_buf || max_count <= 0) return 0;
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    char path[512];
+    snprintf(path, sizeof(path), "%s\\vitals-%04u-%02u-%02u.csv",
+             log_dir, (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay);
+
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+
+    char line[1024];
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return 0;
+    }
+
+    int has_cpu_temp = (strstr(line, "cpu_temp_c") != NULL) ? 1 : 0;
+
+    // Ring buffer into out_buf so we always keep the most recent max_count rows.
+    int32_t total = 0;
+    int32_t head = 0;
+    while (fgets(line, sizeof(line), f)) {
+        VitalsSample s;
+        memset(&s, 0, sizeof(s));
+        unsigned yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+        unsigned long long th = 0;
+        double tot_w = 0.0;
+        int parsed = 0;
+
+        if (has_cpu_temp) {
+            parsed = sscanf(
+                line,
+                "%u-%u-%uT%u:%u:%u,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%u,%u,%u,%u,%u,%u,0x%llx,%lf",
+                &yr, &mo, &dy, &hr, &mn, &sc,
+                &s.cpu_temp_c,
+                &s.cpu_power_w, &s.cpu_core_max_w, &s.cpu_clock_mhz, &s.cpu_util_pct,
+                &s.ram_used_gb, &s.ram_total_gb, &s.ram_util_pct,
+                &s.gpu_temp_c, &s.gpu_power_w, &s.gpu_power_limit_w,
+                &s.gpu_clock_mhz, &s.gpu_mem_clock_mhz,
+                &s.gpu_util_pct, &s.gpu_fan_pct,
+                &s.gpu_vram_used_mb, &s.gpu_vram_total_mb,
+                &th, &tot_w
+            );
+            if (parsed < 24) continue;
+            s.cpu_temp_ok = (s.cpu_temp_c > 0.0) ? 1u : 0u;
+        } else {
+            parsed = sscanf(
+                line,
+                "%u-%u-%uT%u:%u:%u,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%u,%u,%u,%u,%u,%u,0x%llx,%lf",
+                &yr, &mo, &dy, &hr, &mn, &sc,
+                &s.cpu_power_w, &s.cpu_core_max_w, &s.cpu_clock_mhz, &s.cpu_util_pct,
+                &s.ram_used_gb, &s.ram_total_gb, &s.ram_util_pct,
+                &s.gpu_temp_c, &s.gpu_power_w, &s.gpu_power_limit_w,
+                &s.gpu_clock_mhz, &s.gpu_mem_clock_mhz,
+                &s.gpu_util_pct, &s.gpu_fan_pct,
+                &s.gpu_vram_used_mb, &s.gpu_vram_total_mb,
+                &th, &tot_w
+            );
+            if (parsed < 23) continue;
+            s.cpu_temp_ok = 0u;
+        }
+
+        s.year = yr; s.month = mo; s.day = dy;
+        s.hour = hr; s.minute = mn; s.second = sc;
+        s.cpu_ok = 1u;
+        s.gpu_ok = 1u;
+        s.gpu_throttle_reasons = (uint64_t)th;
+
+        out_buf[head] = s;
+        head = (head + 1) % max_count;
+        total++;
+    }
+    fclose(f);
+
+    int32_t count = (total < max_count) ? total : max_count;
+    if (total > max_count && head != 0) {
+        // Rotate ring buffer into chronological order in-place using a small temp copy.
+        VitalsSample* tmp = (VitalsSample*)malloc((size_t)count * sizeof(VitalsSample));
+        if (tmp) {
+            int32_t tail_len = count - head;
+            memcpy(tmp, out_buf + head, (size_t)tail_len * sizeof(VitalsSample));
+            memcpy(tmp + tail_len, out_buf, (size_t)head * sizeof(VitalsSample));
+            memcpy(out_buf, tmp, (size_t)count * sizeof(VitalsSample));
+            free(tmp);
+        }
+    }
+    return count;
 }

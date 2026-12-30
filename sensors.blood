@@ -42,4 +42,6 @@ pub extern service NativeSensors {
     fn sample(mut out: Sample) -> i32 = "vitals_sample"
     fn log_append(log_dir: std.ffi.CStr, s: Sample) -> i32 = "vitals_log_append"
     fn sleep_ms(ms: u32) = "vitals_sleep_ms"
+    fn apply_window_icon(hwnd: u64) = "vitals_apply_window_icon"
+    fn load_today_csv(log_dir: std.ffi.CStr, @ptr mut out_buf: [Sample], max_count: i32) -> i32 = "vitals_load_today_csv"
 }
