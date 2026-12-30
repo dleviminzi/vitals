@@ -1,0 +1,45 @@
+namespace vitals
+
+@repr(C)
+@derive(Copy)
+pub struct Sample {
+    year: u32 = 0u32
+    month: u32 = 0u32
+    day: u32 = 0u32
+    hour: u32 = 0u32
+    minute: u32 = 0u32
+    second: u32 = 0u32
+
+    cpu_temp_c: f64 = 0.0
+    cpu_power_w: f64 = 0.0
+    cpu_core_max_w: f64 = 0.0
+    cpu_clock_mhz: f64 = 0.0
+    cpu_util_pct: f64 = 0.0
+    cpu_ok: u32 = 0u32
+    cpu_temp_ok: u32 = 0u32
+
+    ram_used_gb: f64 = 0.0
+    ram_total_gb: f64 = 0.0
+    ram_util_pct: f64 = 0.0
+
+    gpu_ok: u32 = 0u32
+    gpu_temp_c: f64 = 0.0
+    gpu_power_w: f64 = 0.0
+    gpu_power_limit_w: f64 = 0.0
+    gpu_clock_mhz: u32 = 0u32
+    gpu_mem_clock_mhz: u32 = 0u32
+    gpu_util_pct: u32 = 0u32
+    gpu_mem_util_pct: u32 = 0u32
+    gpu_fan_pct: u32 = 0u32
+    gpu_vram_used_mb: u32 = 0u32
+    gpu_vram_total_mb: u32 = 0u32
+    gpu_throttle_reasons: u64 = 0u64
+}
+
+pub extern service NativeSensors {
+    fn init() -> i32 = "vitals_init"
+    fn shutdown() = "vitals_shutdown"
+    fn sample(mut out: Sample) -> i32 = "vitals_sample"
+    fn log_append(log_dir: std.ffi.CStr, s: Sample) -> i32 = "vitals_log_append"
+    fn sleep_ms(ms: u32) = "vitals_sleep_ms"
+}

@@ -1,0 +1,12 @@
+.blood/
+logs/
+*.csv
+*.png
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vitals

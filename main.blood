@@ -1,0 +1,837 @@
+namespace vitals
+
+const HIST_CAP: u64 = 60u64
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Tick
+    ToggleLogging
+    SetInterval(u64)
+    ResetPeaks
+}
+
+pub struct AppState {
+    latest: Sample = Sample {}
+    has_sample: bool = false
+    logging: bool = true
+    interval_ix: u64 = 0u64
+    samples_logged: u64 = 0u64
+    log_ok: bool = true
+
+    win_w: f32 = 1020.0
+    win_h: f32 = 610.0
+
+    peak_gpu_temp: f64 = 0.0
+    peak_gpu_power: f64 = 0.0
+    peak_gpu_vram_gb: f64 = 0.0
+    peak_cpu_temp: f64 = 0.0
+    peak_cpu_power: f64 = 0.0
+    peak_cpu_clock: f64 = 0.0
+    peak_ram_gb: f64 = 0.0
+    peak_total_power: f64 = 0.0
+
+    hist_gpu_temp: Vec<f64>
+    hist_gpu_power: Vec<f64>
+    hist_gpu_vram: Vec<f64>
+    hist_total_power: Vec<f64>
+    hist_cpu_temp: Vec<f64>
+    hist_cpu_power: Vec<f64>
+    hist_cpu_clock: Vec<f64>
+    hist_ram_gb: Vec<f64>
+}
+
+fn new_state() -> AppState {
+    AppState {
+        hist_gpu_temp: Vec.with_capacity<f64>(HIST_CAP)
+        hist_gpu_power: Vec.with_capacity<f64>(HIST_CAP)
+        hist_gpu_vram: Vec.with_capacity<f64>(HIST_CAP)
+        hist_total_power: Vec.with_capacity<f64>(HIST_CAP)
+        hist_cpu_temp: Vec.with_capacity<f64>(HIST_CAP)
+        hist_cpu_power: Vec.with_capacity<f64>(HIST_CAP)
+        hist_cpu_clock: Vec.with_capacity<f64>(HIST_CAP)
+        hist_ram_gb: Vec.with_capacity<f64>(HIST_CAP)
+    }
+}
+
+fn interval_ms(ix: u64) -> u64 {
+    match ix {
+        0u64 => 1000u64
+        1u64 => 2000u64
+        _ => 5000u64
+    }
+}
+
+fn window_span_label(ix: u64) -> str {
+    match ix {
+        0u64 => "-60s"
+        1u64 => "-2m"
+        _ => "-5m"
+    }
+}
+
+fn push_hist(mut v: Vec<f64>, val: f64) {
+    if v.len() >= HIST_CAP {
+        let next = v.slice(1u64, v.len())
+        v = move next
+    }
+    v.push(val)
+}
+
+fn fmt_1dp(val: f64) -> str {
+    let clamped = if val < 0.0 { 0.0 } else { val }
+    let tenths = (clamped * 10.0 + 0.5).to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}"
+}
+
+fn fmt_0dp(val: f64) -> str {
+    let clamped = if val < 0.0 { 0.0 } else { val }
+    let n = (clamped + 0.5).to_i64()
+    "${n}"
+}
+
+fn fmt_2digit(n: u32) -> str {
+    if n < 10u32 { "0${n}" } else { "${n}" }
+}
+
+fn fmt_time(s: Sample) -> str {
+    if s.year == 0u32 { return "--:--:--" }
+    "${fmt_2digit(s.hour)}:${fmt_2digit(s.minute)}:${fmt_2digit(s.second)}"
+}
+
+fn fmt_log_path(s: Sample) -> str {
+    if s.year == 0u32 { return "logs\\vitals.csv" }
+    "logs\\vitals-${s.year}-${fmt_2digit(s.month)}-${fmt_2digit(s.day)}.csv"
+}
+
+fn throttle_label(reasons: u64) -> (str, ui.kit.BadgeTone) {
+    let active = reasons & 0xECu64
+    if active == 0u64 {
+        return ("NOMINAL", ui.kit.BadgeTone.Ok)
+    }
+    if (active & 0x40u64) != 0u64 {
+        return ("HW THERMAL", ui.kit.BadgeTone.Danger)
+    }
+    if (active & 0x80u64) != 0u64 {
+        return ("POWER BRAKE", ui.kit.BadgeTone.Danger)
+    }
+    if (active & 0x08u64) != 0u64 {
+        return ("HW SLOWDOWN", ui.kit.BadgeTone.Danger)
+    }
+    if (active & 0x20u64) != 0u64 {
+        return ("SW THERMAL", ui.kit.BadgeTone.Warn)
+    }
+    if (active & 0x04u64) != 0u64 {
+        return ("POWER CAP", ui.kit.BadgeTone.Warn)
+    }
+    ("THROTTLED", ui.kit.BadgeTone.Warn)
+}
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn clamp01_f32(x: f32) -> f32 {
+    clamp_f32(x, 0.0, 1.0)
+}
+
+fn temp_accent(c: f64, hot_c: f64) -> ui.Color {
+    if c >= hot_c {
+        ui.Color.from_rgb(0xEF4444u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xF97316u32, 1.0)
+    }
+}
+
+fn total_power_color(w: f64) -> ui.Color {
+    if w >= 650.0 {
+        ui.Color.from_rgb(0xEF4444u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xF97316u32, 1.0)
+    }
+}
+
+fn record_sample(mut s: AppState) needs { NativeSensors } {
+    let cur = Sample {}
+    let _ = NativeSensors.sample(mut cur)
+    s.latest = cur
+    s.has_sample = true
+
+    let total_w = cur.cpu_power_w + cur.gpu_power_w
+    let vram_gb = cur.gpu_vram_used_mb.to_f64() / 1024.0
+
+    if cur.gpu_temp_c > s.peak_gpu_temp { s.peak_gpu_temp = cur.gpu_temp_c }
+    if cur.gpu_power_w > s.peak_gpu_power { s.peak_gpu_power = cur.gpu_power_w }
+    if vram_gb > s.peak_gpu_vram_gb { s.peak_gpu_vram_gb = vram_gb }
+    if cur.cpu_temp_ok != 0u32 && cur.cpu_temp_c > s.peak_cpu_temp {
+        s.peak_cpu_temp = cur.cpu_temp_c
+    }
+    if cur.cpu_power_w > s.peak_cpu_power { s.peak_cpu_power = cur.cpu_power_w }
+    if cur.cpu_clock_mhz > s.peak_cpu_clock { s.peak_cpu_clock = cur.cpu_clock_mhz }
+    if cur.ram_used_gb > s.peak_ram_gb { s.peak_ram_gb = cur.ram_used_gb }
+    if total_w > s.peak_total_power { s.peak_total_power = total_w }
+
+    push_hist(mut s.hist_gpu_temp, cur.gpu_temp_c)
+    push_hist(mut s.hist_gpu_power, cur.gpu_power_w)
+    push_hist(mut s.hist_gpu_vram, vram_gb)
+    push_hist(mut s.hist_total_power, total_w)
+    if cur.cpu_temp_ok != 0u32 {
+        push_hist(mut s.hist_cpu_temp, cur.cpu_temp_c)
+    }
+    push_hist(mut s.hist_cpu_power, cur.cpu_power_w)
+    push_hist(mut s.hist_cpu_clock, cur.cpu_clock_mhz)
+    push_hist(mut s.hist_ram_gb, cur.ram_used_gb)
+
+    if s.logging {
+        let ok = NativeSensors.log_append(c"logs", cur)
+        if ok != 0 {
+            s.samples_logged += 1u64
+            s.log_ok = true
+        } else {
+            s.log_ok = false
+        }
+    }
+}
+
+fn draw_single_chart(
+    mut ctx: ui.canvas.Ctx,
+    w: f32,
+    h: f32,
+    series: [f64],
+    y_min: f64,
+    y_max: f64,
+    accent: ui.Color,
+) {
+    let pad_l: f32 = 2.0
+    let pad_r: f32 = 5.0
+    let pad_t: f32 = 7.0
+    let pad_b: f32 = 5.0
+    let plot_w = if w > pad_l + pad_r + 4.0 { w - pad_l - pad_r } else { 4.0 }
+    let plot_h = if h > pad_t + pad_b + 4.0 { h - pad_t - pad_b } else { 4.0 }
+    let base_y = pad_t + plot_h
+
+    let grid_st = ui.canvas.StrokeStyle {
+        width: 1.0
+        ink: ui.Color.from_rgb(0x202026u32, 0.9)
+    }
+    for g in 0..4u64 {
+        let gy = pad_t + (plot_h * (g.to_f64() / 3.0).to_f32())
+        ctx.line(ui.canvas.Pt.new(pad_l, gy), ui.canvas.Pt.new(pad_l + plot_w, gy), grid_st)
+    }
+
+    let n = series.len()
+    if n < 2u64 { return }
+
+    let denom = (HIST_CAP - 1u64).to_f64()
+    let span = if y_max > y_min { y_max - y_min } else { 1.0 }
+    let offset = HIST_CAP - n
+
+    let fill_col = ui.Color.with_alpha(accent, 0.13)
+    let stroke_st = ui.canvas.StrokeStyle { width: 2.0, ink: accent }
+
+    let last_x = pad_l
+    let last_y = base_y
+
+    for i in 0..(n - 1u64) {
+        let x0 = pad_l + (((offset + i).to_f64() / denom).to_f32()) * plot_w
+        let x1 = pad_l + (((offset + i + 1u64).to_f64() / denom).to_f32()) * plot_w
+        let t0 = clamp01_f32(((series[i] - y_min) / span).to_f32())
+        let t1 = clamp01_f32(((series[i + 1u64] - y_min) / span).to_f32())
+        let y0 = base_y - t0 * plot_h
+        let y1 = base_y - t1 * plot_h
+
+        let a = ui.canvas.Pt.new(x0, y0)
+        let b = ui.canvas.Pt.new(x1, y1)
+        let b0 = ui.canvas.Pt.new(x0, base_y)
+        let b1 = ui.canvas.Pt.new(x1, base_y)
+
+        ctx.tri_solid(a, b, b1, fill_col, 0u32)
+        ctx.tri_solid(a, b1, b0, fill_col, 0u32)
+        ctx.line(a, b, stroke_st)
+
+        last_x = x1
+        last_y = y1
+    }
+
+    let glow_st = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.with_alpha(accent, 0.4) }
+    ctx.arc(ui.canvas.Pt.new(last_x, last_y), 4.0, 0.0, 6.283185, glow_st)
+    let dot_st = ui.canvas.StrokeStyle { width: 2.0, ink: accent }
+    ctx.arc(ui.canvas.Pt.new(last_x, last_y), 1.8, 0.0, 6.283185, dot_st)
+}
+
+fn draw_metric_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    card_w: f32,
+    canvas_h: f32,
+    title: str,
+    hero_val: str,
+    hero_unit: str,
+    peak_text: str,
+    sub_left: str,
+    sub_right: str,
+    span_label: str,
+    range_label: str,
+    accent: ui.Color,
+    hero_color: ui.Color,
+    series: [f64],
+    y_min: f64,
+    y_max: f64,
+) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141417u32, 1.0))
+        border: .Some(ui.Color.from_rgb(0x242429u32, 1.0))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 11.0)
+    })
+    let dot_st = v.style(ui.Style {
+        bg: .Some(accent)
+        radius: 3.0
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xA1A1AAu32, 1.0))
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let peak_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x71717Au32, 1.0))
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+    })
+    let hero_st = v.style(ui.Style {
+        color: .Some(hero_color)
+        font: ui.Font { size_pt: 21.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let unit_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x71717Au32, 1.0))
+        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM, explicit_face: true }
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xA1A1AAu32, 1.0))
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_REGULAR, explicit_face: true }
+    })
+    let axis_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x52525Bu32, 1.0))
+        font: ui.Font { size_pt: 9.5, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+    })
+
+    let cv_w = clamp_f32(card_w - 24.0, 80.0, 1200.0)
+
+    v.col(key, ui.Box { w: .Fixed(card_w), h: .Hug, gap: 5.0, style: card_st }) { mut v =>
+        v.row("h", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("hl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot_st })
+                v.text("t", title, lbl_st)
+            }
+            v.text("pk", peak_text, peak_st)
+        }
+
+        v.row("val", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .SpaceBetween }) { mut v =>
+            v.row("vl", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .End }) { mut v =>
+                v.text("num", hero_val, hero_st)
+                v.text("u", hero_unit, unit_st)
+            }
+            v.text("sr", sub_right, sub_st)
+        }
+
+        v.canvas("cv", ui.Size.new(cv_w, canvas_h)) { mut ctx, _t =>
+            draw_single_chart(mut ctx, cv_w, canvas_h, series, y_min, y_max, accent)
+        }
+
+        v.row("ax", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("al", "${span_label} · ${range_label}", axis_st)
+            v.text("ar", sub_left, axis_st)
+        }
+    }
+}
+
+fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let cur = s.latest
+    let total_w = cur.cpu_power_w + cur.gpu_power_w
+    let vram_used_gb = cur.gpu_vram_used_mb.to_f64() / 1024.0
+    let vram_tot_gb = if cur.gpu_vram_total_mb > 0u32 { cur.gpu_vram_total_mb.to_f64() / 1024.0 } else { 32.0 }
+    let ram_tot_gb = if cur.ram_total_gb > 1.0 { cur.ram_total_gb } else { 96.0 }
+    let gpu_lim_w = if cur.gpu_power_limit_w > 1.0 { cur.gpu_power_limit_w } else { 575.0 }
+    let span_lbl = window_span_label(s.interval_ix)
+
+    // Responsive geometry derived from live window logical size
+    let pad_x: f32 = 16.0
+    let pad_y: f32 = 14.0
+    let gap: f32 = 10.0
+    let content_w = clamp_f32(s.win_w - pad_x * 2.0, 480.0, 3200.0)
+    let card_w = (content_w - gap * 3.0) / 4.0
+    let canvas_h = clamp_f32((s.win_h - 354.0) / 2.0, 56.0, 360.0)
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0C0C0Eu32, 1.0))
+        pad: ui.Insets.xy(pad_x, pad_y)
+    })
+    let strip_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141417u32, 1.0))
+        border: .Some(ui.Color.from_rgb(0x242429u32, 1.0))
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    let div_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x242429u32, 1.0))
+    })
+    let footer_st = v.style(ui.Style {
+        pad: ui.Insets.xy(2.0, 2.0)
+    })
+
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF4F4F5u32, 1.0))
+        font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD, explicit_face: true }
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x71717Au32, 1.0))
+        font: ui.Font { size_pt: 11.5, face: ui.FACE_REGULAR, explicit_face: true }
+    })
+    let k_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x71717Au32, 1.0))
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let v_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xE4E4E7u32, 1.0))
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let v_tot_st = v.style(ui.Style {
+        color: .Some(total_power_color(total_w))
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x71717Au32, 1.0))
+        font: ui.Font { size_pt: 10.5, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+    })
+
+    let pill_orange_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x271910u32, 1.0))
+        border: .Some(ui.Color.from_rgb(0x52311Bu32, 1.0))
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let pill_orange_txt = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xFB923Cu32, 1.0))
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+    let pill_gray_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1A1A1Fu32, 1.0))
+        border: .Some(ui.Color.from_rgb(0x2B2B32u32, 1.0))
+        border_w: 1.0
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let pill_gray_txt = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xA1A1AAu32, 1.0))
+        font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD, explicit_face: true }
+    })
+
+    let btn_sm = ui.kit.ButtonStyle {
+        kind: ui.kit.ButtonKind.Secondary
+        size: ui.kit.ButtonSize.Sm
+        radius: 6.0
+    }
+
+    let white = ui.Color.from_rgb(0xF4F4F5u32, 1.0)
+    let orange = ui.Color.from_rgb(0xF97316u32, 1.0)
+    let warm_gray = ui.Color.from_rgb(0xA1A1AAu32, 1.0)
+    let g_temp_acc = temp_accent(cur.gpu_temp_c, 82.0)
+    let g_temp_hero = if cur.gpu_temp_c >= 82.0 { g_temp_acc } else { white }
+    let c_temp_acc = temp_accent(cur.cpu_temp_c, 90.0)
+    let c_temp_hero = if cur.cpu_temp_ok != 0u32 && cur.cpu_temp_c >= 90.0 { c_temp_acc } else { white }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        // --- 1. Header Bar ---
+        v.row("hdr", ui.Box { w: .Fixed(content_w), h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("hl", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("title", "Vitals", title_st)
+                v.text("hw", "Hardware Telemetry", sub_st)
+                if s.logging {
+                    v.row("b_log", ui.Box { w: .Hug, h: .Hug, style: pill_orange_st }) { mut v =>
+                        v.text("t", "● LOGGING", pill_orange_txt)
+                    }
+                } else {
+                    v.row("b_log", ui.Box { w: .Hug, h: .Hug, style: pill_gray_st }) { mut v =>
+                        v.text("t", "PAUSED", pill_gray_txt)
+                    }
+                }
+                let (th_lbl, th_tone) = throttle_label(cur.gpu_throttle_reasons)
+                if th_tone == ui.kit.BadgeTone.Ok {
+                    v.row("b_th", ui.Box { w: .Hug, h: .Hug, style: pill_gray_st }) { mut v =>
+                        v.text("t", "GPU ${th_lbl}", pill_gray_txt)
+                    }
+                } else {
+                    ui.kit.badge(mut v, "b_th", "GPU ${th_lbl}", th_tone, .Dark)
+                }
+            }
+            v.row("hr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.segments(
+                    mut v,
+                    "iv_seg",
+                    ["1s", "2s", "5s"],
+                    s.interval_ix,
+                    104.0,
+                    .Dark,
+                    { ix => Msg.SetInterval(ix) },
+                )
+                let toggle_lbl = if s.logging { "Pause" } else { "Resume" }
+                ui.kit.button(mut v, "btn_log", toggle_lbl, btn_sm, .Dark, Msg.ToggleLogging)
+                ui.kit.button(mut v, "btn_pk", "Reset Peaks", btn_sm, .Dark, Msg.ResetPeaks)
+            }
+        }
+
+        // --- 2. Compact Summary Strip ---
+        v.row("strip", ui.Box { w: .Fixed(content_w), h: .Hug, align: .Center, justify: .SpaceBetween, style: strip_st }) { mut v =>
+            v.col("st_tot", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("k", "COMBINED POWER", k_st)
+                v.text("v", "${fmt_1dp(total_w)} W  (pk ${fmt_0dp(s.peak_total_power)} W)", v_tot_st)
+            }
+            v.rect("d1", ui.Box { w: .Fixed(1.0), h: .Fixed(24.0), style: div_st })
+            v.col("st_gpu", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("k", "GPU CLOCKS & FAN", k_st)
+                v.text("v", "${cur.gpu_clock_mhz} MHz · Mem ${cur.gpu_mem_clock_mhz} MHz · Fan ${cur.gpu_fan_pct}%", v_st)
+            }
+            v.rect("d2", ui.Box { w: .Fixed(1.0), h: .Fixed(24.0), style: div_st })
+            v.col("st_cpu", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("k", "CPU LOAD & HOT CORE", k_st)
+                v.text("v", "${fmt_1dp(cur.cpu_util_pct)}% · Max Core ${fmt_1dp(cur.cpu_core_max_w)} W", v_st)
+            }
+            v.rect("d3", ui.Box { w: .Fixed(1.0), h: .Fixed(24.0), style: div_st })
+            v.col("st_log", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("k", "SAMPLES FLUSHED", k_st)
+                v.text("v", "${s.samples_logged} · ${fmt_time(cur)}", v_st)
+            }
+        }
+
+        // --- 3. Row 1: GPU Temp | GPU Power | GPU VRAM | Combined Power ---
+        v.row("row1", ui.Box { w: .Fixed(content_w), h: .Hug, gap: gap }) { mut v =>
+            draw_metric_card(
+                mut v,
+                "m_gtemp",
+                card_w,
+                canvas_h,
+                "GPU TEMP",
+                fmt_1dp(cur.gpu_temp_c),
+                "°C",
+                "pk ${fmt_1dp(s.peak_gpu_temp)}°",
+                "Fan ${cur.gpu_fan_pct}%",
+                "Util ${cur.gpu_util_pct}%",
+                span_lbl,
+                "20–95°",
+                g_temp_acc,
+                g_temp_hero,
+                s.hist_gpu_temp.view_of(),
+                20.0,
+                95.0,
+            )
+            draw_metric_card(
+                mut v,
+                "m_gpwr",
+                card_w,
+                canvas_h,
+                "GPU POWER",
+                fmt_1dp(cur.gpu_power_w),
+                "W",
+                "pk ${fmt_0dp(s.peak_gpu_power)}W",
+                "${cur.gpu_clock_mhz} MHz",
+                "${fmt_0dp((cur.gpu_power_w / gpu_lim_w) * 100.0)}% TDP",
+                span_lbl,
+                "0–600W",
+                orange,
+                white,
+                s.hist_gpu_power.view_of(),
+                0.0,
+                600.0,
+            )
+            draw_metric_card(
+                mut v,
+                "m_vram",
+                card_w,
+                canvas_h,
+                "GPU VRAM",
+                fmt_1dp(vram_used_gb),
+                "GB",
+                "pk ${fmt_1dp(s.peak_gpu_vram_gb)}",
+                "${cur.gpu_mem_clock_mhz} MHz",
+                "${fmt_0dp((vram_used_gb / vram_tot_gb) * 100.0)}%",
+                span_lbl,
+                "0–32G",
+                warm_gray,
+                white,
+                s.hist_gpu_vram.view_of(),
+                0.0,
+                32.0,
+            )
+            draw_metric_card(
+                mut v,
+                "m_tot",
+                card_w,
+                canvas_h,
+                "TOTAL POWER",
+                fmt_1dp(total_w),
+                "W",
+                "pk ${fmt_0dp(s.peak_total_power)}W",
+                "CPU+GPU",
+                "${fmt_0dp(cur.cpu_power_w)}+${fmt_0dp(cur.gpu_power_w)}W",
+                span_lbl,
+                "0–800W",
+                total_power_color(total_w),
+                white,
+                s.hist_total_power.view_of(),
+                0.0,
+                800.0,
+            )
+        }
+
+        // --- 4. Row 2: CPU Temp | CPU Power | CPU Clock | System RAM ---
+        v.row("row2", ui.Box { w: .Fixed(content_w), h: .Hug, gap: gap }) { mut v =>
+            let cpu_t_val = if cur.cpu_temp_ok != 0u32 { fmt_1dp(cur.cpu_temp_c) } else { "—" }
+            let cpu_t_pk = if cur.cpu_temp_ok != 0u32 { "pk ${fmt_1dp(s.peak_cpu_temp)}°" } else { "admin req" }
+            let cpu_t_sub = if cur.cpu_temp_ok != 0u32 { "Ryzen Tdie" } else { "Run as Admin" }
+            draw_metric_card(
+                mut v,
+                "m_ctemp",
+                card_w,
+                canvas_h,
+                "CPU TEMP",
+                cpu_t_val,
+                "°C",
+                cpu_t_pk,
+                cpu_t_sub,
+                "Max ${fmt_1dp(cur.cpu_core_max_w)}W",
+                span_lbl,
+                "25–100°",
+                c_temp_acc,
+                c_temp_hero,
+                s.hist_cpu_temp.view_of(),
+                25.0,
+                100.0,
+            )
+            draw_metric_card(
+                mut v,
+                "m_cpwr",
+                card_w,
+                canvas_h,
+                "CPU POWER",
+                fmt_1dp(cur.cpu_power_w),
+                "W",
+                "pk ${fmt_0dp(s.peak_cpu_power)}W",
+                "RAPL Pkg0",
+                "Core ${fmt_1dp(cur.cpu_core_max_w)}W",
+                span_lbl,
+                "0–230W",
+                orange,
+                white,
+                s.hist_cpu_power.view_of(),
+                0.0,
+                230.0,
+            )
+            draw_metric_card(
+                mut v,
+                "m_cclk",
+                card_w,
+                canvas_h,
+                "CPU CLOCK",
+                fmt_0dp(cur.cpu_clock_mhz),
+                "MHz",
+                "pk ${fmt_0dp(s.peak_cpu_clock)}",
+                "Actual Freq",
+                "Load ${fmt_1dp(cur.cpu_util_pct)}%",
+                span_lbl,
+                "2.5–6G",
+                orange,
+                white,
+                s.hist_cpu_clock.view_of(),
+                2500.0,
+                6000.0,
+            )
+            draw_metric_card(
+                mut v,
+                "m_ram",
+                card_w,
+                canvas_h,
+                "SYSTEM RAM",
+                fmt_1dp(cur.ram_used_gb),
+                "GB",
+                "pk ${fmt_1dp(s.peak_ram_gb)}",
+                "/${fmt_0dp(ram_tot_gb)}G RAM",
+                "${fmt_0dp(cur.ram_util_pct)}%",
+                span_lbl,
+                "0–96G",
+                warm_gray,
+                white,
+                s.hist_ram_gb.view_of(),
+                0.0,
+                96.0,
+            )
+        }
+
+        // --- 5. Footer ---
+        v.row("ftr", ui.Box { w: .Fixed(content_w), h: .Hug, align: .Center, justify: .SpaceBetween, style: footer_st }) { mut v =>
+            v.text("fl", "CSV Log: ${fmt_log_path(cur)}", meta_st)
+            let flush_txt = if s.log_ok { "FlushFileBuffers OK · Crash-safe" } else { "Flush error" }
+            v.text("fr", flush_txt, meta_st)
+        }
+    }
+}
+
+fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { NativeSensors } {
+    match move msg {
+        Msg.Tick => {
+            record_sample(mut s)
+            cmds.after(std.time.millis(interval_ms(s.interval_ix).to_i64()), Msg.Tick)
+        }
+        Msg.ToggleLogging => {
+            s.logging = !s.logging
+        }
+        Msg.SetInterval(ix) => {
+            s.interval_ix = ix
+        }
+        Msg.ResetPeaks => {
+            let vram_gb = s.latest.gpu_vram_used_mb.to_f64() / 1024.0
+            s.peak_gpu_temp = s.latest.gpu_temp_c
+            s.peak_gpu_power = s.latest.gpu_power_w
+            s.peak_gpu_vram_gb = vram_gb
+            s.peak_cpu_temp = if s.latest.cpu_temp_ok != 0u32 { s.latest.cpu_temp_c } else { 0.0 }
+            s.peak_cpu_power = s.latest.cpu_power_w
+            s.peak_cpu_clock = s.latest.cpu_clock_mhz
+            s.peak_ram_gb = s.latest.ram_used_gb
+            s.peak_total_power = s.latest.cpu_power_w + s.latest.gpu_power_w
+        }
+    }
+}
+
+fn run_headless(max_samples: u64, interval_s: u64) -> u8 needs { NativeSensors, std.sys.Stdio } {
+    let _ = NativeSensors.init()
+    defer NativeSensors.shutdown()
+    NativeSensors.sleep_ms(250u32)
+
+    let count: u64 = 0u64
+    loop {
+        let cur = Sample {}
+        let _ = NativeSensors.sample(mut cur)
+        let _ = NativeSensors.log_append(c"logs", cur)
+        let total_w = cur.cpu_power_w + cur.gpu_power_w
+        let ctemp = if cur.cpu_temp_ok != 0u32 { "${fmt_1dp(cur.cpu_temp_c)}C " } else { "" }
+        let line = "${fmt_time(cur)} | CPU ${ctemp}${fmt_1dp(cur.cpu_power_w)}W ${fmt_0dp(cur.cpu_clock_mhz)}MHz ${fmt_1dp(cur.cpu_util_pct)}% | GPU ${fmt_1dp(cur.gpu_temp_c)}C ${fmt_1dp(cur.gpu_power_w)}W ${cur.gpu_clock_mhz}MHz Fan ${cur.gpu_fan_pct}% | RAM ${fmt_1dp(cur.ram_used_gb)}GB | Total ${fmt_1dp(total_w)}W\n"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) ?? ()
+        count += 1u64
+        if max_samples > 0u64 && count >= max_samples {
+            break
+        }
+        NativeSensors.sleep_ms((interval_s * 1000u64).to_u32())
+    }
+    0u8
+}
+
+fn run_gui() -> u8 needs { ui.WindowHost, NativeSensors } {
+    let _ = NativeSensors.init()
+    defer NativeSensors.shutdown()
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = new_state()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "Vitals", 1560.0, 920.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+            if r.window(ui.app.MAIN) is .Some(info) {
+                let sc = if info.scale > 0.5 { info.scale } else { 1.0 }
+                if info.w > 100.0 && info.h > 100.0 {
+                    s.win_w = info.w / sc
+                    s.win_h = info.h / sc
+                }
+            }
+            let _ = r.send(mut s, ui.app.MAIN, Msg.Tick, { mut st, move m, mut c => on(mut st, move m, mut c) })
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    if r.window(ui.app.MAIN) is .Some(info) {
+                        let sc = if info.scale > 0.5 { info.scale } else { 1.0 }
+                        if info.w > 100.0 && info.h > 100.0 {
+                            s.win_w = info.w / sc
+                            s.win_h = info.h / sc
+                        }
+                    }
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { slot, info } => {
+                    let sc = if info.scale > 0.5 { info.scale } else { 1.0 }
+                    if info.w > 100.0 && info.h > 100.0 {
+                        s.win_w = info.w / sc
+                        s.win_h = info.h / sc
+                    }
+                    pump = r.finish_shell_change(slot, info)
+                    r.invalidate(ui.app.MAIN)
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, NativeSensors } {
+        let args = std.os.args()
+        let headless = false
+        let max_samples: u64 = 0u64
+        let interval_s: u64 = 1u64
+
+        for i in 0..args.len() {
+            let a = args[i]
+            if a == "--headless" {
+                headless = true
+            } else if a == "--once" {
+                headless = true
+                max_samples = 1u64
+            } else if a == "--samples" && i + 1u64 < args.len() {
+                headless = true
+                max_samples = std.num.parse_u64(args[i + 1u64]) ?? 3u64
+            } else if a == "--interval" && i + 1u64 < args.len() {
+                let iv = std.num.parse_u64(args[i + 1u64]) ?? 1u64
+                if iv > 0u64 { interval_s = iv }
+            }
+        }
+
+        if headless {
+            run_headless(max_samples, interval_s)
+        } else {
+            run_gui()
+        }
+    }
+}
