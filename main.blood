@@ -408,6 +408,17 @@ fn draw_chart_canvas(
     }
 }
 
+fn sample_at_frac(hist: [Sample], start: u64, frac: f64) -> Sample {
+    let n = hist.len()
+    if n == 0u64 { return Sample {} }
+    if n <= start { return hist[n - 1u64] }
+    let span = n - start
+    if span <= 1u64 { return hist[start] }
+    let rel = ((span - 1u64).to_f64() * frac + 0.5).to_u64()
+    let idx = if start + rel >= n { n - 1u64 } else { start + rel }
+    hist[idx]
+}
+
 fn draw_interactive_canvas(
     mut v: ui.View<Msg>,
     key: str,
@@ -426,10 +437,11 @@ fn draw_interactive_canvas(
 ) {
     let clear_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.02))
+        hover_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.015))
         pressed_bg: .Some(ui.Color.clear())
         pad: ui.Insets.zero()
     })
+    let hover_mask = ui.InputMask.of(.Move).with(.Leave)
     v.stack(key, ui.Box { w: .Fixed(cv_w), h: .Fixed(cv_h) }) { mut v =>
         v.canvas("cv", ui.Size.new(cv_w, cv_h)) { mut ctx, _t =>
             draw_chart_canvas(
@@ -448,18 +460,14 @@ fn draw_interactive_canvas(
             )
         }
         v.button_box("hit", "", .Fixed(cv_w), .Fixed(cv_h), clear_st, move click_msg)
-        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        v.on_input_masked(hover_mask, |move ev: ui.InputEvent| -> ui.Reply<Msg> {
             match ev.kind {
-                .Start => {
-                    let frac = if ev.rect.w > 1.0 { clamp01_f32((ev.x - ev.rect.x) / ev.rect.w) } else { 1.0 }
-                    .Some(Msg.Scrub(frac))
-                }
                 .Move => {
-                    let frac = if ev.rect.w > 1.0 { clamp01_f32((ev.x - ev.rect.x) / ev.rect.w) } else { 1.0 }
-                    .Some(Msg.Scrub(frac))
+                    let frac = if ev.rect.w > 1.0 { clamp01_f32(ev.x / ev.rect.w) } else { 1.0 }
+                    .Send(Msg.Scrub(frac))
                 }
-                .End => .Some(Msg.ClearScrub)
-                .Cancel => .Some(Msg.ClearScrub)
+                .Leave => .Send(Msg.ClearScrub)
+                _ => .Pass
             }
         })
     }
@@ -562,9 +570,22 @@ fn draw_metric_card(
             Msg.ZoomChart(metric),
         )
 
+        let hist_view = s.history.view_of()
+        let t_start = fmt_time(sample_at_frac(hist_view, start, 0.0))
+        let t_end = fmt_time(sample_at_frac(hist_view, start, 1.0))
+        let axis_hi_st = v.style(ui.Style {
+            color: .Some(orange)
+            font: ui.Font { size_pt: 9.5, face: ui.FACE_TABULAR_MONO, explicit_face: true }
+        })
+
         v.row("ax", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("al", "${window_label(s.window_ix)} · ${range_label}", axis_st)
-            v.text("ar", sub_left, axis_st)
+            v.text("al", t_start, axis_st)
+            if s.scrub_active {
+                v.text("am", fmt_time(shown), axis_hi_st)
+            } else {
+                v.text("am", "${range_label} · ${sub_left}", axis_st)
+            }
+            v.text("ar", t_end, axis_st)
         }
     }
 }
@@ -649,8 +670,12 @@ fn draw_zoomed_view(
 
     let cv_w = clamp_f32(content_w - 32.0, 200.0, 3100.0)
     let cv_h = clamp_f32(s.win_h - 320.0, 140.0, 1400.0)
-    let first_t = if n > start { fmt_time(s.history[start]) } else { "--:--:--" }
-    let last_t = if n > 0u64 { fmt_time(s.history[n - 1u64]) } else { "--:--:--" }
+    let hv = s.history.view_of()
+    let t0 = fmt_time(sample_at_frac(hv, start, 0.0))
+    let t25 = fmt_time(sample_at_frac(hv, start, 0.25))
+    let t50 = fmt_time(sample_at_frac(hv, start, 0.5))
+    let t75 = fmt_time(sample_at_frac(hv, start, 0.75))
+    let t100 = fmt_time(sample_at_frac(hv, start, 1.0))
 
     v.col("zoom_card", ui.Box { w: .Fixed(content_w), h: .Hug, gap: 12.0, style: card_st }) { mut v =>
         // Top bar: Back button + quick metric switcher
@@ -670,9 +695,9 @@ fn draw_zoomed_view(
                 v.row("z_t", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     v.rect("zd", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st })
                     let mode_lbl = if s.scrub_active {
-                        "${metric_name(metric)}  ·  SCRUBBING @ ${fmt_time(shown)}"
+                        "${metric_name(metric)}  ·  @ ${fmt_time(shown)}"
                     } else {
-                        "${metric_name(metric)}  ·  LIVE  (drag chart to scrub)"
+                        "${metric_name(metric)}  ·  LIVE  (hover chart to scrub · ${range_label})"
                     }
                     v.text("zt", mode_lbl, lbl_st)
                 }
@@ -720,11 +745,13 @@ fn draw_zoomed_view(
             Msg.ClearScrub,
         )
 
-        // Axis timestamps + range
+        // Axis timestamps (5 evenly spaced clock times across the window)
         v.row("z_ax", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("al", first_t, axis_st)
-            v.text("am", "Range: ${range_label}  ·  Window: ${window_label(s.window_ix)}", axis_st)
-            v.text("ar", last_t, axis_st)
+            v.text("a0", t0, axis_st)
+            v.text("a1", t25, axis_st)
+            v.text("a2", t50, axis_st)
+            v.text("a3", t75, axis_st)
+            v.text("a4", t100, axis_st)
         }
     }
 }
@@ -953,7 +980,7 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
 
         // --- 4. Footer ---
         v.row("ftr", ui.Box { w: .Fixed(content_w), h: .Hug, align: .Center, justify: .SpaceBetween, style: footer_st }) { mut v =>
-            v.text("fl", "CSV Log: ${fmt_log_path(shown)}  ·  Click chart to enlarge, drag to scrub", meta_st)
+            v.text("fl", "CSV Log: ${fmt_log_path(shown)}  ·  Hover chart to scrub, click to enlarge", meta_st)
             let flush_txt = if s.log_ok { "FlushFileBuffers OK" } else { "Flush error" }
             v.text("fr", flush_txt, meta_st)
         }
